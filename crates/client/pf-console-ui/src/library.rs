@@ -239,6 +239,10 @@ enum Asked {
 /// go while it is wanted, and its picture be fetched again and again. An answer is up to 16 MiB.
 const PICTURE_ASKS: usize = 12;
 
+/// Cover asks kept, past which the least wanted goes. More than a screen lacks at once: the
+/// covers it draws and the [`ArtBudget::ahead`](crate::art::ArtBudget) places past them.
+const COVER_ASKS: usize = 128;
+
 struct Shared {
     phase: LibraryPhase,
     /// Shared with each screen's copy: a writer clones the list only when a screen still
@@ -246,10 +250,17 @@ struct Shared {
     games: Arc<Vec<LibraryGame>>,
     /// Disk cache vs live host. Live [`LibraryShared::set_games`] resets this to [`Stale::No`].
     stale: Stale,
-    /// Every poster of the fetch on hand, encoded, by title id. Kept for the fetch, not
-    /// queued: whichever screen is up decodes what it lacks, and a cover a screen evicted
-    /// or never drew comes back from here. Cleared when a fetch begins.
+    /// The posters on hand, encoded, by title id. Not queued: whichever screen is up decodes
+    /// what it lacks, and a cover a screen evicted or never drew comes back from here. Cleared
+    /// when a fetch begins.
     art: HashMap<String, Arc<[u8]>>,
+    /// The titles of [`Shared::art`], the one whose poster came first at the front.
+    art_came: VecDeque<String>,
+    /// How many posters stay: every one of the fetch, until [`LibraryShared::keep_art`].
+    art_kept: usize,
+    /// The covers a screen looked for in [`Shared::art`] and did not find, the most wanted
+    /// first.
+    cover_asks: VecDeque<String>,
     /// Posters a host decoded on its own thread, waiting to be adopted. Separate from
     /// [`Shared::art`] because taking one costs nothing: the work is already done.
     decoded_in: VecDeque<(String, DecodedPoster)>,
@@ -342,6 +353,9 @@ impl Default for LibraryShared {
             games: Arc::default(),
             stale: Stale::No,
             art: HashMap::new(),
+            art_came: VecDeque::new(),
+            art_kept: usize::MAX,
+            cover_asks: VecDeque::new(),
             decoded_in: VecDeque::new(),
             asks: VecDeque::new(),
             art_scale: None,
@@ -396,6 +410,8 @@ impl LibraryShared {
         s.phase = LibraryPhase::Loading;
         s.stale = Stale::No;
         s.art.clear();
+        s.art_came.clear();
+        s.cover_asks.clear();
         s.decoded_in.clear();
         s.asks.clear();
         s.generation += 1;
@@ -626,8 +642,33 @@ impl LibraryShared {
         self.0.lock().unwrap().status_gen
     }
 
+    /// The encoded poster of title `id`. Past the count [`Self::keep_art`] set, the poster that
+    /// came first goes: a screen that looks for that one again asks for it.
     pub fn push_art(&self, id: String, bytes: Vec<u8>) {
-        self.0.lock().unwrap().art.insert(id, bytes.into());
+        let mut s = self.0.lock().unwrap();
+        s.cover_asks.retain(|asked| *asked != id);
+        if s.art.insert(id.clone(), bytes.into()).is_none() {
+            s.art_came.push_back(id);
+        }
+        while s.art.len() > s.art_kept {
+            let Some(first) = s.art_came.pop_front() else {
+                break;
+            };
+            s.art.remove(&first);
+        }
+    }
+
+    /// Keep the posters of `kept` titles at most. For a host that fetches a cover once
+    /// [`Self::cover_asks`] names it: a host that pushes every cover once keeps them all.
+    pub fn keep_art(&self, kept: usize) {
+        self.0.lock().unwrap().art_kept = kept;
+    }
+
+    /// The covers a screen looked for and found no bytes of, the most wanted first, `max` at
+    /// most. Nothing is consumed: a title leaves once [`Self::push_art`] brings its poster.
+    pub fn cover_asks(&self, max: usize) -> Vec<String> {
+        let s = self.0.lock().unwrap();
+        s.cover_asks.iter().take(max).cloned().collect()
     }
 
     /// A poster a host already decoded, off the thread that draws.
@@ -668,7 +709,7 @@ impl LibraryShared {
     pub(crate) fn ask_pictures(&self, lacks: Vec<(String, ArtKind)>) {
         let mut s = self.0.lock().unwrap();
         for (id, kind) in lacks.into_iter().rev() {
-            // The shell fetches every cover unasked.
+            // A cover is asked for where a place looks for its bytes: `take_picture`.
             if kind == ArtKind::Cover {
                 continue;
             }
@@ -684,11 +725,16 @@ impl LibraryShared {
     }
 
     /// Title `id`'s picture of `kind`, encoded, once it is here: `Some(None)` when there is none.
-    /// Its bytes are let go of here. A cover's stay, as [`Self::art_for`] says.
+    /// Its bytes are let go of here. A cover's stay, and one that is not here is asked for, as
+    /// [`Self::art_for`] says.
     pub(crate) fn take_picture(&self, id: &str, kind: ArtKind) -> Option<Option<Arc<[u8]>>> {
         let mut s = self.0.lock().unwrap();
         if kind == ArtKind::Cover {
-            return s.art.get(id).cloned().map(Some);
+            let cover = s.art.get(id).cloned();
+            if cover.is_none() {
+                s.ask_covers(&[id]);
+            }
+            return cover.map(Some);
         }
         let here =
             |a: &PictureAsk| a.id == id && a.kind == kind && matches!(a.state, Asked::Answered(_));
@@ -756,17 +802,42 @@ impl LibraryShared {
     }
 
     /// The first `max` of `ids` that have bytes, in that order. Nothing is consumed: a screen
-    /// asks for what it lacks, on-screen titles first, and decodes at its own pace.
+    /// asks for what it lacks, on-screen titles first, and decodes at its own pace. The `ids`
+    /// with no bytes become [`Self::cover_asks`], in that order.
     pub(crate) fn art_for<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
         max: usize,
     ) -> Vec<(String, Arc<[u8]>)> {
-        let s = self.0.lock().unwrap();
-        ids.into_iter()
-            .filter_map(|id| s.art.get(id).map(|b| (id.to_string(), b.clone())))
-            .take(max)
-            .collect()
+        let mut s = self.0.lock().unwrap();
+        let (mut here, mut lacks) = (Vec::new(), Vec::new());
+        for id in ids {
+            match s.art.get(id) {
+                Some(bytes) if here.len() < max => here.push((id.to_string(), bytes.clone())),
+                Some(_) => {}
+                None => lacks.push(id),
+            }
+        }
+        s.ask_covers(&lacks);
+        here
+    }
+}
+
+impl Shared {
+    /// Put `lacks`, the most wanted first, at the head of the cover asks.
+    fn ask_covers(&mut self, lacks: &[&str]) {
+        let lacks = &lacks[..lacks.len().min(COVER_ASKS)];
+        let asks = &mut self.cover_asks;
+        // A screen asks every frame, and the same asks at the head change nothing.
+        let head = asks.iter().take(lacks.len()).map(String::as_str);
+        if head.eq(lacks.iter().copied()) {
+            return;
+        }
+        asks.retain(|asked| !lacks.contains(&asked.as_str()));
+        for id in lacks.iter().rev() {
+            asks.push_front((*id).to_string());
+        }
+        asks.truncate(COVER_ASKS);
     }
 }
 
@@ -880,6 +951,60 @@ mod tests {
             shared.art_for(["g0", "g1"], 9).is_empty(),
             "a new fetch starts clean"
         );
+    }
+
+    /// A cover a screen looks for and does not find is asked for, the last screen's first, until
+    /// its poster comes or a fetch begins.
+    #[test]
+    fn a_cover_with_no_bytes_is_asked_for_most_wanted_first() {
+        let shared = LibraryShared::default();
+        shared.push_art("g1".into(), vec![1]);
+        assert_eq!(shared.art_for(["g3", "g1", "g2"], 0).len(), 0);
+        assert_eq!(
+            shared.cover_asks(9),
+            ["g3", "g2"],
+            "asked for with no room too"
+        );
+        shared.art_for(["g4", "g2"], 8);
+        assert_eq!(shared.cover_asks(9), ["g4", "g2", "g3"]);
+        assert_eq!(shared.cover_asks(1), ["g4"], "bounded");
+        assert_eq!(shared.take_picture("g5", ArtKind::Cover), None);
+        assert_eq!(
+            shared.cover_asks(9),
+            ["g5", "g4", "g2", "g3"],
+            "a page's cover"
+        );
+        shared.push_art("g2".into(), vec![2]);
+        assert_eq!(
+            shared.cover_asks(9),
+            ["g5", "g4", "g3"],
+            "here: asked no more"
+        );
+        let many: Vec<String> = (0..COVER_ASKS + 9).map(|i| format!("m{i}")).collect();
+        shared.art_for(many.iter().map(String::as_str), 8);
+        let asks = shared.cover_asks(usize::MAX);
+        assert_eq!(asks.len(), COVER_ASKS, "the least wanted go");
+        assert_eq!(asks[0], "m0");
+        shared.begin_fetch();
+        assert!(shared.cover_asks(9).is_empty(), "a new fetch starts clean");
+    }
+
+    /// A host that fetches covers as they are asked for bounds the posters kept: the one that
+    /// came first goes, and comes back by being asked for.
+    #[test]
+    fn kept_art_lets_the_poster_that_came_first_go() {
+        let shared = LibraryShared::default();
+        let ids =
+            |got: Vec<(String, Arc<[u8]>)>| got.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        shared.keep_art(2);
+        for i in 0..3 {
+            shared.push_art(format!("g{i}"), vec![i as u8]);
+        }
+        shared.push_art("g1".into(), vec![9]);
+        assert_eq!(ids(shared.art_for(["g0", "g1", "g2"], 8)), ["g1", "g2"]);
+        assert_eq!(shared.cover_asks(9), ["g0"]);
+        shared.push_art("g0".into(), vec![0]);
+        assert_eq!(ids(shared.art_for(["g0", "g1", "g2"], 8)), ["g0", "g2"]);
     }
 
     /// A title's pictures, text and player count survive the JSON a shell pushes, and a shell that

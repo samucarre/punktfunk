@@ -2,6 +2,7 @@
 //! keeps the presence pips, waking a host, its power actions and screens, the log upload, the
 //! speed test and the host's profiles. Each runs on a thread of its own and answers through the
 //! shell's model or a channel the tick drains.
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -16,8 +17,8 @@ use pf_client_core::profiles::{enumerate, start_seat};
 use pf_client_core::trust::{self, Answered, HostEdit};
 use pf_client_core::wol;
 use pf_console_ui::{
-    LibraryPhase, PairPhase, PairStatus, ProfilesAnswer, RequestKey, SeatWake, SpeedPhase, Stale,
-    WakeStatus,
+    LibraryPhase, LibraryShared, PairPhase, PairStatus, ProfilesAnswer, RequestKey, SeatWake,
+    SpeedPhase, Stale, WakeStatus,
 };
 use punktfunk_core::client::{NativeClient, PairedHost, PqPin};
 use punktfunk_core::PunktfunkError;
@@ -35,8 +36,16 @@ use crate::services::{budget, screens};
 /// Max time per tick to adopt art. Half a 60 Hz frame; a burst costs a visible beat, not a stall.
 const ART_DRAIN_BUDGET: Duration = Duration::from_millis(8);
 
-/// How long the covers that failed wait before their one retry.
+/// How long a title waits before its cover is fetched again: one that failed, for its one retry,
+/// and one that was sent, which the model asks for until a tick hands it over.
 const ART_RETRY_AFTER: Duration = Duration::from_secs(3);
+
+/// Posters the model keeps: three times what a desktop screen holds decoded, so the bytes of
+/// a cover on screen stay. As `services::art` stores them, a few tens of KiB each.
+const ART_KEPT: usize = 512;
+
+/// How long the art worker rests with no cover to fetch. Under three frames at 60 Hz.
+const ART_IDLE: Duration = Duration::from_millis(40);
 
 /// What a finished pairing ceremony reports. The shell re-reads its rows from the document.
 pub(super) struct PairOutcome {
@@ -171,7 +180,16 @@ impl Service {
         self.handles.library.set_stale(Stale::No);
         self.art = loaded.fingerprint.map(|pin| {
             let (host, mgmt) = (loaded.host, loaded.mgmt_port);
-            spawn_art(host, mgmt, loaded.port, loaded.identity, pin, games)
+            let library = self.handles.library.clone();
+            spawn_art(
+                host,
+                mgmt,
+                loaded.port,
+                loaded.identity,
+                pin,
+                games,
+                library,
+            )
         });
     }
 
@@ -728,8 +746,11 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
         .ok();
 }
 
-/// Fetch every title's poster in the background and hand the shell its bytes. One agent for
-/// the whole run, so the covers cost one mTLS handshake rather than one each.
+/// Fetch posters in the background and hand the shell their bytes: first the covers a screen
+/// asks for, then the other titles in list order while the model has room for them. So a
+/// library that fits [`ART_KEPT`] is fetched whole, and a larger one costs the memory of that
+/// many posters. One agent for the whole run, so the covers cost one mTLS handshake rather
+/// than one each.
 ///
 /// The shell decodes on its own worker, only the covers near the cursor, and caps how many it
 /// holds. A cover decoded here bypasses that cap, so a large library would sit in memory whole.
@@ -743,7 +764,9 @@ fn spawn_art(
     identity: (String, String),
     pin: [u8; 32],
     games: Vec<GameEntry>,
+    library: LibraryShared,
 ) -> ArtReceiver {
+    library.keep_art(ART_KEPT);
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancelled.clone();
@@ -775,34 +798,38 @@ fn spawn_art(
         let send = |id: String, bytes: Vec<u8>| {
             !worker_cancel.load(Ordering::Relaxed) && tx.send((id, bytes)).is_ok()
         };
-        let mut missed = Vec::new();
-        for game in games {
+        let by_id: HashMap<&str, &GameEntry> = games.iter().map(|g| (g.id.as_str(), g)).collect();
+        // When a title's cover was last fetched, and how often in a row that failed. A cover
+        // that failed is fetched once more while a screen asks for it: a Wi-Fi hiccup must
+        // not leave a title blank for the session.
+        let mut tried: HashMap<&str, (Instant, u8)> = HashMap::new();
+        let (mut unasked, mut sent) = (games.iter(), 0usize);
+        loop {
             if worker_cancel.load(Ordering::Relaxed) {
                 return;
             }
-            match fetch(&game) {
-                Some(bytes) => {
-                    if !send(game.id, bytes) {
-                        return;
-                    }
-                }
-                None => missed.push(game),
-            }
-        }
-        // A cover no candidate answered gets one more pass once the rest are in: a Wi-Fi
-        // hiccup must not leave a title blank for the session.
-        missed.retain(|g| {
-            [&g.art.portrait, &g.art.header, &g.art.hero]
-                .iter()
-                .any(|p| p.is_some())
-        });
-        if missed.is_empty() {
-            return;
-        }
-        std::thread::sleep(ART_RETRY_AFTER);
-        for game in missed {
-            if let Some(bytes) = fetch(&game) {
-                if !send(game.id, bytes) {
+            let due = |id: &str| match tried.get(id) {
+                Some((at, fails)) => *fails < 2 && at.elapsed() >= ART_RETRY_AFTER,
+                None => true,
+            };
+            let asks = library.cover_asks(usize::MAX);
+            let asked = (asks.iter().map(String::as_str).filter(|id| due(id)))
+                .find_map(|id| by_id.get(id).copied());
+            let next = asked.or_else(|| {
+                let room = sent < ART_KEPT;
+                room.then(|| unasked.find(|g| !tried.contains_key(g.id.as_str())))?
+            });
+            let Some(game) = next else {
+                std::thread::sleep(ART_IDLE);
+                continue;
+            };
+            let fails = tried.get(game.id.as_str()).map_or(0, |(_, fails)| *fails);
+            let cover = fetch(game);
+            let fails = if cover.is_some() { 0 } else { fails + 1 };
+            tried.insert(&game.id, (Instant::now(), fails));
+            if let Some(bytes) = cover {
+                sent += 1;
+                if !send(game.id.clone(), bytes) {
                     return;
                 }
             }
